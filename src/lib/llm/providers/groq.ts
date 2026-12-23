@@ -20,6 +20,7 @@ const GROQ_CHAT_COMPLETIONS_URL =
 
 interface GroqApiResponse {
   choices?: Array<{
+    finish_reason?: string | null;
     message?: {
       content?: string | null;
     };
@@ -36,14 +37,33 @@ interface GroqApiResponse {
   };
 }
 
+export interface GroqProviderOptions {
+  maxCompletionTokens?: number;
+  reasoningEffort?: "low" | "medium" | "high";
+}
+
+function isTruncationError(message: string): boolean {
+  return /max[_\s]completion[_\s]tokens|finish[_\s]reason.*length|output was truncated|truncated/i.test(
+    message
+  );
+}
+
 export class GroqProvider implements LLMProvider {
   readonly id = "groq" as const;
   readonly model: string;
   private readonly apiKey: string;
+  private readonly maxCompletionTokens: number;
+  private readonly reasoningEffort: "low" | "medium" | "high";
 
-  constructor(apiKey: string, model: string = "openai/gpt-oss-120b") {
+  constructor(
+    apiKey: string,
+    model: string = "openai/gpt-oss-120b",
+    providerOptions: GroqProviderOptions = {}
+  ) {
     this.apiKey = apiKey.trim();
     this.model = model.trim() || "openai/gpt-oss-120b";
+    this.maxCompletionTokens = providerOptions.maxCompletionTokens ?? 8192;
+    this.reasoningEffort = providerOptions.reasoningEffort ?? "low";
   }
 
   isConfigured(): boolean {
@@ -128,40 +148,84 @@ export class GroqProvider implements LLMProvider {
       });
     }
 
+    try {
+      return await this.executeChatCompletionRequest(
+        systemPrompt,
+        userPrompt,
+        schemaName,
+        schema,
+        this.maxCompletionTokens,
+        options
+      );
+    } catch (err) {
+      // One bounded retry with a larger token budget specifically for truncation.
+      const msg = err instanceof Error ? err.message : String(err);
+      const retryBudget = Math.min(32768, Math.max(this.maxCompletionTokens + 2048, this.maxCompletionTokens * 2));
+      if (isTruncationError(msg) && retryBudget > this.maxCompletionTokens) {
+        return await this.executeChatCompletionRequest(
+          systemPrompt,
+          userPrompt,
+          schemaName,
+          schema,
+          retryBudget,
+          options
+        );
+      }
+      throw err;
+    }
+  }
+
+  private async executeChatCompletionRequest(
+    systemPrompt: string,
+    userPrompt: string,
+    schemaName: string,
+    schema: unknown,
+    maxTokens: number,
+    options: LLMProviderCallOptions
+  ): Promise<{ content: string; tokenUsage: TokenUsage | null }> {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), options.timeoutMs);
     const onAbort = () => controller.abort();
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
+      const requestBody: Record<string, unknown> = {
+        model: this.model,
+        temperature: 0.1,
+        max_completion_tokens: maxTokens,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            name: schemaName,
+            strict: true,
+            schema,
+          },
+        },
+      };
+
+      if (/gpt-oss/i.test(this.model)) {
+        requestBody.reasoning_effort = this.reasoningEffort;
+      }
+
       const response = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${this.apiKey}`,
         },
-        body: JSON.stringify({
-          model: this.model,
-          temperature: 0.1,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-          response_format: {
-            type: "json_schema",
-            json_schema: {
-              name: schemaName,
-              strict: true,
-              schema,
-            },
-          },
-        }),
+        body: JSON.stringify(requestBody),
         signal: controller.signal,
       });
 
       if (!response.ok) {
         const text = await response.text().catch(() => "");
-        const retryable = response.status === 429 || response.status >= 500;
+        const truncated = isTruncationError(text);
+        const retryable =
+          !truncated && (response.status === 429 || response.status >= 500);
         throw new LLMProviderError(
           `Groq API error (HTTP ${response.status}): ${text.slice(0, 300)}`,
           {
@@ -181,6 +245,17 @@ export class GroqProvider implements LLMProvider {
           retryable: true,
           cause: err,
         });
+      }
+
+      const finishReason = payload.choices?.[0]?.finish_reason;
+      if (finishReason === "length") {
+        throw new LLMProviderError(
+          `Groq output was truncated (finish_reason=length at max_completion_tokens=${maxTokens}).`,
+          {
+            providerId: this.id,
+            retryable: false,
+          }
+        );
       }
 
       const content = payload.choices?.[0]?.message?.content;

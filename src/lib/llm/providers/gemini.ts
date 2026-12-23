@@ -40,9 +40,9 @@ export class GeminiProvider implements LLMProvider {
   readonly model: string;
   private readonly apiKey: string;
 
-  constructor(apiKey: string, model: string = "gemini-2.5-flash") {
+  constructor(apiKey: string, model: string = "gemini-3.5-flash-lite") {
     this.apiKey = apiKey.trim();
-    this.model = model.trim() || "gemini-2.5-flash";
+    this.model = model.trim() || "gemini-3.5-flash-lite";
   }
 
   isConfigured(): boolean {

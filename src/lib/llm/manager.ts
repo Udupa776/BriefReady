@@ -38,9 +38,42 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function logLlmDiagnostic(event: {
+  provider: string;
+  model: string;
+  status: "success" | "fallback" | "error";
+  analysisMode: AnalysisMode | "error";
+  durationMs: number;
+  apiRequestCount: number;
+  tokenUsage: TokenUsage | null;
+  fallbackReason?: string | null;
+}) {
+  // Never log API keys or confidential client requirement text.
+  const sanitizedReason = event.fallbackReason
+    ? event.fallbackReason
+        .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
+        .replace(/\b(gsk_|sk-|AIza)\S+/g, "[REDACTED_KEY]")
+        .slice(0, 260)
+    : null;
+  console.info(
+    JSON.stringify({
+      scope: "llm.manager",
+      provider: event.provider,
+      model: event.model,
+      status: event.status,
+      analysisMode: event.analysisMode,
+      durationMs: event.durationMs,
+      apiRequestCount: event.apiRequestCount,
+      tokenUsage: event.tokenUsage,
+      fallbackReason: sanitizedReason,
+    })
+  );
+}
+
 export class LLMProviderManager {
   private readonly config: LLMRuntimeConfig;
   private readonly providers: Record<LLMProviderId, LLMProvider>;
+  private readonly groqBackupProvider: LLMProvider | null;
 
   constructor(
     configOverrides?: Partial<LLMRuntimeConfig>,
@@ -49,16 +82,29 @@ export class LLMProviderManager {
     const base = getLLMConfig();
     this.config = { ...base, ...configOverrides };
 
+    const groqOpts = {
+      maxCompletionTokens: this.config.groqMaxCompletionTokens,
+      reasoningEffort: this.config.groqReasoningEffort,
+    };
+
     this.providers = {
       groq:
         providerOverrides?.groq ??
-        new GroqProvider(this.config.groqApiKey, this.config.groqModel),
+        new GroqProvider(this.config.groqApiKey, this.config.groqModel, groqOpts),
       gemini:
         providerOverrides?.gemini ??
         new GeminiProvider(this.config.geminiApiKey, this.config.geminiModel),
       deterministic:
         providerOverrides?.deterministic ?? new DeterministicProvider(),
     };
+
+    const backupKey = (this.config.groqApiKey2 ?? "").trim();
+    this.groqBackupProvider =
+      !providerOverrides?.groq &&
+      backupKey.length > 0 &&
+      backupKey !== (this.config.groqApiKey ?? "").trim()
+        ? new GroqProvider(backupKey, this.config.groqModel, groqOpts)
+        : null;
   }
 
   async extractRequirements(
@@ -146,19 +192,41 @@ export class LLMProviderManager {
     const secondaryId: "groq" | "gemini" =
       primaryId === "groq" ? "gemini" : "groq";
 
-    const candidateChain: Array<{ id: "groq" | "gemini"; isPrimary: boolean }> = [
-      { id: primaryId, isPrimary: true },
-    ];
+    const candidateChain: Array<{
+      id: "groq" | "gemini";
+      label: string;
+      provider: LLMProvider;
+      isPrimary: boolean;
+    }> = [];
+
+    const pushProviderEntries = (id: "groq" | "gemini", isPrimary: boolean) => {
+      candidateChain.push({
+        id,
+        label: id,
+        provider: this.providers[id],
+        isPrimary,
+      });
+      if (id === "groq" && this.groqBackupProvider) {
+        candidateChain.push({
+          id: "groq",
+          label: "groq (backup key)",
+          provider: this.groqBackupProvider,
+          isPrimary: false,
+        });
+      }
+    };
+
+    pushProviderEntries(primaryId, true);
     if (this.config.enableLlmFallback) {
-      candidateChain.push({ id: secondaryId, isPrimary: false });
+      pushProviderEntries(secondaryId, false);
     }
 
     const failureReasons: string[] = [];
 
     for (const candidate of candidateChain) {
-      const provider = this.providers[candidate.id];
+      const provider = candidate.provider;
       if (!provider.isConfigured()) {
-        failureReasons.push(`${candidate.id} API key not configured`);
+        failureReasons.push(`${candidate.label} API key not configured`);
         continue;
       }
 
@@ -175,10 +243,18 @@ export class LLMProviderManager {
               ? `Primary provider (${primaryId}) unavailable: ${failureReasons.join("; ")}`
               : null;
 
-          return {
-            result,
-            meta: buildMeta(result, mode, fallbackReason, result.tokenUsage),
-          };
+          const meta = buildMeta(result, mode, fallbackReason, result.tokenUsage);
+          logLlmDiagnostic({
+            provider: result.providerUsed,
+            model: result.modelUsed,
+            status: mode === "llm_primary" ? "success" : "fallback",
+            analysisMode: mode,
+            durationMs: meta.latencyMs,
+            apiRequestCount,
+            tokenUsage: result.tokenUsage,
+            fallbackReason,
+          });
+          return { result, meta };
         } catch (err) {
           const message =
             err instanceof Error ? err.message : "Unknown provider error";
@@ -191,17 +267,28 @@ export class LLMProviderManager {
             continue;
           }
 
-          failureReasons.push(`${candidate.id}: ${message}`);
+          failureReasons.push(`${candidate.label}: ${message}`);
           break;
         }
       }
     }
 
     if (!this.config.enableRuleBasedFallback) {
-      throw new LLMProviderError(
-        `All configured LLM providers failed and rule-based fallback is disabled: ${failureReasons.join("; ")}`,
-        { providerId: primaryId, retryable: false }
-      );
+      const reason = `All configured LLM providers failed and rule-based fallback is disabled: ${failureReasons.join("; ")}`;
+      logLlmDiagnostic({
+        provider: primaryId,
+        model: this.providers[primaryId].model,
+        status: "error",
+        analysisMode: "error",
+        durationMs: Math.max(0, Date.now() - startedAt),
+        apiRequestCount,
+        tokenUsage: null,
+        fallbackReason: reason,
+      });
+      throw new LLMProviderError(reason, {
+        providerId: primaryId,
+        retryable: false,
+      });
     }
 
     const detResult = await invoke(this.providers.deterministic);
@@ -210,9 +297,17 @@ export class LLMProviderManager {
         ? failureReasons.join("; ")
         : "External providers unavailable.";
 
-    return {
-      result: detResult,
-      meta: buildMeta(detResult, "deterministic_fallback", reasonSummary, null),
-    };
+    const meta = buildMeta(detResult, "deterministic_fallback", reasonSummary, null);
+    logLlmDiagnostic({
+      provider: detResult.providerUsed,
+      model: detResult.modelUsed,
+      status: "fallback",
+      analysisMode: "deterministic_fallback",
+      durationMs: meta.latencyMs,
+      apiRequestCount,
+      tokenUsage: null,
+      fallbackReason: reasonSummary,
+    });
+    return { result: detResult, meta };
   }
 }

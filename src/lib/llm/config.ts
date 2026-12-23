@@ -3,7 +3,10 @@ import { getServerEnv } from "@/lib/env";
 export interface LLMRuntimeConfig {
   primaryProvider: "groq" | "gemini";
   groqApiKey: string;
+  groqApiKey2: string;
   groqModel: string;
+  groqMaxCompletionTokens: number;
+  groqReasoningEffort: "low" | "medium" | "high";
   geminiApiKey: string;
   geminiModel: string;
   enableLlmFallback: boolean;
@@ -17,7 +20,10 @@ export function getLLMConfig(): LLMRuntimeConfig {
   return {
     primaryProvider: env.llmProvider,
     groqApiKey: env.groqApiKey,
+    groqApiKey2: env.groqApiKey2,
     groqModel: env.groqModel,
+    groqMaxCompletionTokens: env.groqMaxCompletionTokens,
+    groqReasoningEffort: env.groqReasoningEffort,
     geminiApiKey: env.geminiApiKey,
     geminiModel: env.geminiModel,
     enableLlmFallback: env.enableLlmFallback,

@@ -1,7 +1,10 @@
 export interface ServerEnvConfig {
   llmProvider: "groq" | "gemini";
   groqApiKey: string;
+  groqApiKey2: string;
   groqModel: string;
+  groqMaxCompletionTokens: number;
+  groqReasoningEffort: "low" | "medium" | "high";
   geminiApiKey: string;
   geminiModel: string;
   enableLlmFallback: boolean;
@@ -45,12 +48,24 @@ export function getServerEnv(): ServerEnvConfig {
   const rawGroqModel = (process.env.GROQ_MODEL ?? "").trim();
   const rawGeminiModel = (process.env.GEMINI_MODEL ?? "").trim();
 
+  const rawEffort = (process.env.GROQ_REASONING_EFFORT ?? "low").trim().toLowerCase();
+  const groqReasoningEffort: "low" | "medium" | "high" =
+    rawEffort === "medium" || rawEffort === "high" ? rawEffort : "low";
+
   return {
     llmProvider,
     groqApiKey: (process.env.GROQ_API_KEY ?? "").trim(),
+    groqApiKey2: (process.env.GROQ_API_KEY2 ?? "").trim(),
     groqModel: rawGroqModel || "openai/gpt-oss-120b",
+    groqMaxCompletionTokens: parsePositiveInt(
+      process.env.GROQ_MAX_COMPLETION_TOKENS,
+      8192,
+      1024,
+      32768
+    ),
+    groqReasoningEffort,
     geminiApiKey: (process.env.GEMINI_API_KEY ?? "").trim(),
-    geminiModel: rawGeminiModel || "gemini-2.5-flash",
+    geminiModel: rawGeminiModel || "gemini-3.5-flash-lite",
     enableLlmFallback: parseBoolean(process.env.ENABLE_LLM_FALLBACK, true),
     enableRuleBasedFallback: parseBoolean(
       process.env.ENABLE_RULE_BASED_FALLBACK,
@@ -75,7 +90,7 @@ export function getSafeHealthStatus() {
   const env = getServerEnv();
   return {
     configuredPrimary: env.llmProvider,
-    groqConfigured: env.groqApiKey.length > 0,
+    groqConfigured: env.groqApiKey.length > 0 || env.groqApiKey2.length > 0,
     groqModel: env.groqModel,
     geminiConfigured: env.geminiApiKey.length > 0,
     geminiModel: env.geminiModel,

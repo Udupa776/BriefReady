@@ -38,9 +38,7 @@ const STRUCTURED_CONSTRAINT_STRICT_SCHEMA = {
         null,
       ],
     },
-    value: {
-      anyOf: [{ type: "string" }, { type: "number" }, { type: "null" }],
-    },
+    value: { type: ["string", "null"] },
     unit: { type: ["string", "null"] },
     rawText: { type: "string" },
   },
@@ -638,11 +636,41 @@ export function parseAndValidateExtractionResult(
     parsed.requirements = parsed.requirements.map((req) => {
       if (!req || typeof req !== "object") return req;
       const r = { ...(req as Record<string, unknown>) };
+      if (r.actor === undefined) r.actor = null;
+      if (r.action === undefined) r.action = null;
+      if (r.object === undefined) r.object = null;
+      if (r.sourceQuote === undefined) r.sourceQuote = null;
+      if (r.whyAmbiguous === undefined) r.whyAmbiguous = null;
       if (Array.isArray(r.constraints)) {
         r.constraints = r.constraints.map(normalizeConstraint);
       }
       return r;
     });
+  }
+  if (parsed && typeof parsed === "object") {
+    if (parsed.fsmCandidate === undefined) {
+      parsed.fsmCandidate = null;
+    } else if (parsed.fsmCandidate && typeof parsed.fsmCandidate === "object") {
+      const fsm = { ...(parsed.fsmCandidate as Record<string, unknown>) };
+      if (Array.isArray(fsm.transitions)) {
+        fsm.transitions = fsm.transitions.map((t) => {
+          if (!t || typeof t !== "object") return t;
+          const tr = { ...(t as Record<string, unknown>) };
+          if (tr.guard === undefined) tr.guard = null;
+          if (tr.linkedRequirementId === undefined) tr.linkedRequirementId = null;
+          return tr;
+        });
+      }
+      if (Array.isArray(fsm.constraints)) {
+        fsm.constraints = fsm.constraints.map((c) => {
+          if (!c || typeof c !== "object") return c;
+          const co = { ...(c as Record<string, unknown>) };
+          if (co.linkedRequirementId === undefined) co.linkedRequirementId = null;
+          return co;
+        });
+      }
+      parsed.fsmCandidate = fsm;
+    }
   }
 
   return LLMExtractionResultSchema.parse(parsed);
